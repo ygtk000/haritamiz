@@ -553,6 +553,7 @@ async function saveDraft(){
     if(!res.error&&old){const gone=(old.photos||[]).filter(p=>row.photos.indexOf(p)<0);if(gone.length)sb.storage.from("photos").remove(gone);}
   }else res=await sb.from("memories").insert(row).select().single();
   if(res.error){btn.disabled=false;btn.textContent="Kaydet";err.textContent="Kaydedilemedi, bağlantını kontrol edip tekrar dene.";return;}
+  if(!d.id)notifyPartner("Yeni bir anı eklendi 💗",(S.names[S.uid]?S.names[S.uid]+" ":"")+"haritaya “"+row.title+"” anısını ekledi.");
   upsertLocal(res.data);S.draft=null;closeSheet();toast("Anınız kaydedildi");
   map.flyTo([row.lat,row.lng],Math.max(map.getZoom(),16),{duration:.8});setTimeout(()=>openDetail(res.data.id),900);
 }
@@ -601,9 +602,47 @@ function openStats(){
     const nm=el("div","addact");const ni=el("input","input");ni.placeholder="Görünen adın";ni.maxLength=40;ni.value=S.names[S.uid]||"";ni.setAttribute("aria-label","Görünen adın");
     const nb=el("button","btn small","Kaydet");nb.onclick=async()=>{const {error}=await sb.from("members").update({display_name:ni.value.trim()}).eq("user_id",S.uid);if(!error){S.names[S.uid]=ni.value.trim();toast("Adın güncellendi");}else toast("Kaydedilemedi");};
     nm.append(ni,nb);acc.appendChild(nm);
-    const out=el("button","btn small","Çıkış yap");out.style.alignSelf="flex-start";out.onclick=async()=>{await sb.auth.signOut();location.reload();};acc.appendChild(out);
+    const out=el("button","btn small","Çıkış yap");out.style.alignSelf="flex-start";out.onclick=async()=>{try{await disablePush();}catch(e){}await sb.auth.signOut();location.reload();};acc.appendChild(out);
+    body.appendChild(pushField());
     body.appendChild(acc);
   },"stats");
+}
+
+/* ---------- push notifications ---------- */
+const PUSH_OK=location.protocol==="https:"&&"serviceWorker" in navigator&&"PushManager" in window&&"Notification" in window;
+const IS_IOS=/iphone|ipad|ipod/i.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
+const STANDALONE=matchMedia("(display-mode: standalone)").matches||navigator.standalone===true;
+function b64uBytes(s){s=s.replace(/-/g,"+").replace(/_/g,"/");const r=atob(s+"===".slice((s.length+3)%4));return Uint8Array.from(r,c=>c.charCodeAt(0));}
+async function pushCall(payload){const {data,error}=await sb.functions.invoke("harita-push",{body:payload});if(error)throw error;return data;}
+async function pushSub(){if(!PUSH_OK)return null;const reg=await navigator.serviceWorker.getRegistration();return reg?reg.pushManager.getSubscription():null;}
+async function saveSub(sub){const j=sub.toJSON();const {error}=await sb.from("harita_push_subs").upsert({endpoint:j.endpoint,p256dh:j.keys.p256dh,auth:j.keys.auth,user_id:S.uid},{onConflict:"endpoint"});if(error)throw error;}
+async function enablePush(){
+  if(await Notification.requestPermission()!=="granted")throw new Error("denied");
+  const reg=await navigator.serviceWorker.ready;
+  let sub=await reg.pushManager.getSubscription();
+  if(!sub){const {publicKey}=await pushCall({action:"key"});sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64uBytes(publicKey)});}
+  await saveSub(sub);
+}
+async function disablePush(){const sub=await pushSub();if(!sub)return;await sb.from("harita_push_subs").delete().eq("endpoint",sub.endpoint);await sub.unsubscribe();}
+async function syncPush(){try{if(PUSH_OK&&Notification.permission==="granted"){const sub=await pushSub();if(sub)await saveSub(sub);}}catch(e){}}
+function notifyPartner(title,body){pushCall({action:"send",target:"others",title,body,url:"./"}).catch(()=>{});}
+function pushField(){
+  const f=el("div","field");f.appendChild(el("span","flabel","Bildirimler"));
+  if(!PUSH_OK){f.appendChild(el("p","hint",IS_IOS&&!STANDALONE?"iPhone'da bildirim almak için Safari'de Paylaş → Ana Ekrana Ekle'ye dokun, sonra uygulamayı ana ekrandan aç.":"Bu tarayıcı bildirimleri desteklemiyor."));return f;}
+  const st=el("p","hint","");const tg=el("button","btn small","…");tg.style.alignSelf="flex-start";tg.disabled=true;
+  const paint=async()=>{const on=Notification.permission==="granted"&&!!(await pushSub());tg.disabled=false;tg.textContent=on?"Bildirimleri kapat":"Bildirimleri aç";tg.dataset.on=on?"1":"";
+    st.textContent=Notification.permission==="denied"?"Bildirim izni kapalı. Tarayıcı ya da telefon ayarlarından bu uygulamaya izin vermelisin.":on?"Bu cihaz bildirim alıyor. Yeni anı eklendiğinde ya da biri mesaj gönderdiğinde haber veririz.":"Yeni anılardan ve mesajlardan haberdar olmak için aç.";};
+  tg.onclick=async()=>{tg.disabled=true;try{if(tg.dataset.on){await disablePush();toast("Bildirimler kapatıldı");}else{await enablePush();toast("Bildirimler açıldı");}}catch(e){toast(e&&e.message==="denied"?"Bildirim izni verilmedi":"Bildirimler ayarlanamadı, tekrar dene");}paint();};
+  paint();f.append(tg,st);
+  const msg=el("textarea","input");msg.maxLength=300;msg.placeholder="Bildirim olarak gidecek mesaj…";msg.setAttribute("aria-label","Bildirim mesajı");msg.style.minHeight="70px";
+  const row=el("div","addact");const send=el("button","btn small","Gönder");const test=el("button","btn small","Kendime dene");
+  const go=async(target)=>{const t=msg.value.trim();if(!t){toast("Önce bir mesaj yaz");return;}send.disabled=test.disabled=true;
+    try{const r=await pushCall({action:"send",target,title:(S.names[S.uid]||"Haritamız")+" diyor ki",body:t,url:"./"});
+      if(!r.total)toast(target==="self"?"Bu hesapta bildirim açık cihaz yok":"Bildirimi açmış başka cihaz yok");else{toast(r.sent+" cihaza gönderildi");if(target!=="self")msg.value="";}}
+    catch(e){toast("Gönderilemedi, bağlantını kontrol et");}send.disabled=test.disabled=false;};
+  send.onclick=()=>go("others");test.onclick=()=>go("self");row.append(send,test);
+  const sf=el("div","field");sf.appendChild(el("span","flabel","Bildirim gönder"));sf.append(msg,row);
+  const wrap=el("div");wrap.style.display="contents";wrap.append(f,sf);return wrap;
 }
 
 /* ---------- themes & map styles ---------- */
@@ -749,7 +788,7 @@ async function enterApp(){
   const {data,error}=await sb.from("members").select("user_id").eq("user_id",S.uid).maybeSingle();
   if(error){gate("join","Bağlantı sorunu, tekrar dene.");return;}
   if(!data){gate("join");return;}
-  S.member=true;$("gate").classList.add("hidden");await loadMemories();subscribe();
+  S.member=true;$("gate").classList.add("hidden");await loadMemories();subscribe();syncPush();
 }
 sb.auth.onAuthStateChange((ev,session)=>{
   const uid=session&&session.user&&session.user.id;
